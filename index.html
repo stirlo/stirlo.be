@@ -19,11 +19,12 @@
   <meta property="og:image" content="https://stirlo.be/android-chrome-512x512.png"/>
   <meta property="og:image:width" content="512"/>
   <meta property="og:image:height" content="512"/>
-  <link rel="stylesheet" href="style.css"/>
+  <link rel="stylesheet" href="style.css?v=heat-1"/>
 </head>
 <body>
   <div id="container">
-    <canvas id="dvdCanvas"></canvas>
+    <div id="impact-wake" aria-hidden="true"><canvas id="card-trail"></canvas></div>
+    <canvas id="dvdCanvas" aria-hidden="true"></canvas>
   </div>
 
   <footer>
@@ -33,6 +34,11 @@
       <a href="https://thelaboratory.cc">The Laboratory</a> |
       <a href="https://thelaboratory.cc/thankyou.html">Thank You</a>
     </p>
+    <div class="card-controls" hidden>
+      <button id="card-sound" type="button" aria-pressed="false">Sound</button>
+      <button id="card-look" type="button">Look: Clean</button>
+      <span id="corner-count">Corners: 0</span>
+    </div>
   </footer>
 
   <script type="importmap">
@@ -48,7 +54,7 @@
   <script async src="./js/es-module-shims.min.js"></script>
 
   <script type="module">
-    import('./js/script.js').catch(err => {
+    import('./js/script.js?v=heat-1').catch(err => {
       // Fallback: show static card if WebGL fails
       console.warn('3D load failed, showing fallback', err);
       document.body.classList.add('fallback');
