@@ -114,3 +114,6 @@ body.loaded #dvdCanvas {
 .card-controls button[aria-pressed="true"] { background: #b6e3a7; color: #10210c; }
 .card-controls button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { #impact-wake i { animation-duration: 1ms; opacity: 0; } }
+
+/* The static business card belongs to the fallback, behind the live renderer. */
+body.card-rendering:not(.fallback) { background: #000; }
