@@ -25,8 +25,14 @@ import {
   Float32BufferAttribute,
   AdditiveBlending,
   DoubleSide,
-  Group
+  Group,
+  BoxGeometry,
+  Color
 } from 'three';
+
+import { bounce } from './collision.js';
+import { createCardAudio } from './card-audio.js';
+import { createQuality, reducedMotion } from './quality.js';
 
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -35,9 +41,8 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 /* ---------- 1. CONFIGURATION ---------- */
 const CARD_WIDTH = 400;      // Card width in pixels
 const CARD_HEIGHT = 225;     // Card height (business card ratio)
-const SPEED = 3;             // Base movement speed
+const SPEED = 110;             // Base movement speed
 const FLIP_SPEED = 0.02;     // Card flip rotation speed
-const BOUNCE_DAMPING = 1.0;  // No speed loss on bounce (true DVD style)
 const SPARK_COUNT = 8;       // Number of sparks on bounce
 const SPARK_LIFE = 800;      // Spark lifetime in ms
 
@@ -55,7 +60,6 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // Optimize for mo
 
 /* ---------- 3. TEXTURE LOADING WITH CACHE BUSTING ---------- */
 const textureLoader = new TextureLoader();
-const cacheBuster = Date.now(); // Force fresh load
 
 // Create fallback materials first
 const frontMaterial = new MeshStandardMaterial({
@@ -73,11 +77,9 @@ const backMaterial = new MeshStandardMaterial({
 });
 
 // Load front texture
-console.log('🖼️ Loading front texture...');
 textureLoader.load(
-  `bizCardFront.png?v=${cacheBuster}`,
+  'bizCardFront.png',
   (texture) => {
-    console.log('✅ Front texture loaded!');
     texture.colorSpace = SRGBColorSpace;
     frontMaterial.map = texture;
     frontMaterial.color.setHex(0xffffff); // Reset to white for texture
@@ -86,16 +88,13 @@ textureLoader.load(
   undefined,
   (error) => {
     console.error('❌ Front texture failed:', error);
-    console.log('🎨 Using fallback green color');
   }
 );
 
 // Load back texture
-console.log('🖼️ Loading back texture...');
 textureLoader.load(
-  `bizcardgreenback.png?v=${cacheBuster}`,
+  'bizcardgreenback.png',
   (texture) => {
-    console.log('✅ Back texture loaded!');
     texture.colorSpace = SRGBColorSpace;
     backMaterial.map = texture;
     backMaterial.color.setHex(0xffffff); // Reset to white for texture
@@ -104,7 +103,6 @@ textureLoader.load(
   undefined,
   (error) => {
     console.error('❌ Back texture failed:', error);
-    console.log('🎨 Using fallback dark green color');
   }
 );
 
@@ -116,11 +114,15 @@ const frontCard = new Mesh(cardGeometry, frontMaterial);
 const backCard = new Mesh(cardGeometry, backMaterial);
 
 // Position back card slightly behind front card
-backCard.position.z = -1;
+const edgeMaterial = new MeshStandardMaterial({ color: 0x71ae4f, metalness: 0.7, roughness: 0.28 });
+const cardEdge = new Mesh(new BoxGeometry(CARD_WIDTH, CARD_HEIGHT, 5), edgeMaterial);
+frontCard.position.z = 3;
+backCard.position.z = -3;
 backCard.rotation.y = Math.PI; // Flip back card 180°
 
 // Group both cards together
 const cardGroup = new Group();
+cardGroup.add(cardEdge);
 cardGroup.add(frontCard);
 cardGroup.add(backCard);
 scene.add(cardGroup);
@@ -157,136 +159,195 @@ const sparksMaterial = new PointsMaterial({
 const sparksSystem = new Points(sparksGeometry, sparksMaterial);
 scene.add(sparksSystem);
 
-/* ---------- 8. PHYSICS VARIABLES ---------- */
-let velocity = new Vector2();
-let isFlipping = false;
-let flipDirection = 1;
-let sparksTimeout;
+const velocity = new Vector2();
+const position = new Vector2();
+const controls = document.querySelector('.card-controls');
+const countLabel = document.querySelector('#corner-count');
+const wake = document.querySelector('#impact-wake');
+const trail = document.querySelector('#card-trail');
+const ink = trail.getContext('2d');
+let previousX = 0;
+let previousY = 0;
+const glow = new Color();
+const swatches = [[0, 100, 45, 58], [0.5, 170, 80, 60], [1, 42, 100, 75], [1.6, -40, 100, 70]];
+const materials = [[0.2, 0.24], [0.9, 0.14], [0.4, 0.3], [0.8, 0.24], [0.5, 0.48]];
+let heat = 0;
+let combo = 0;
+let hits = 0;
+let corners = 0;
+let lastHit = -Infinity;
+let last = 0;
+let lastRender = 0;
+let work = 0;
+let cornerAt = -Infinity;
+let animation;
+const audio = createCardAudio();
+let contextLost = false;
+let qualityScale = 0.75;
+let spin = 0;
+let spinSpeed = 0;
+let squashX = 1;
+let squashY = 1;
+let squashSpeedX = 0;
+let squashSpeedY = 0;
+let cssWorld = 1;
+let boundX = 0;
+let boundY = 0;
+try {
+  const saved = JSON.parse(localStorage.getItem('tfp-card-heat'));
+  if (Number.isSafeInteger(saved?.hits) && saved.hits >= 0) hits = saved.hits;
+  if (Number.isSafeInteger(saved?.corners) && saved.corners >= 0) corners = saved.corners;
+} catch {}
 
-// Color palette for bounces
-const colors = [
-  0xff6b6b, 0x4ecdc4, 0x45b7d1, 0x96ceb4, 
-  0xfeca57, 0xff9ff3, 0x54a0ff, 0x5f27cd
-];
-let colorIndex = 0;
+const quality = createQuality((tier, scale) => {
+  qualityScale = scale;
+  bloomPass.enabled = tier !== 'low';
+  resize();
+});
 
-/* ---------- 9. INITIALIZATION ---------- */
+/** Preserve the two card faces and derive collision bounds in CSS pixels. */
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2) * qualityScale);
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(Math.min(devicePixelRatio, 2) * qualityScale);
+  composer.setSize(innerWidth, innerHeight);
+  cssWorld = 2 * camera.position.z * Math.tan(MathUtils.degToRad(camera.fov / 2)) / innerHeight;
+  const fit = Math.min(1, innerWidth * 0.58 * cssWorld / CARD_WIDTH, innerHeight * 0.5 * cssWorld / CARD_HEIGHT);
+  cardGroup.scale.setScalar(fit);
+  boundX = Math.max(0, (innerWidth - CARD_WIDTH * fit / cssWorld) / 2);
+  boundY = Math.max(0, (innerHeight - CARD_HEIGHT * fit / cssWorld) / 2);
+  trail.width = Math.max(1, Math.round(innerWidth * 0.5));
+  trail.height = Math.max(1, Math.round(innerHeight * 0.5));
+}
+
+/** Reset the existing arrow-key and mouse-controlled card to its starting position. */
 function init() {
-  console.log('🚀 Starting DVD screensaver...');
-
-  // Position camera
   camera.position.z = 800;
-
-  // Set random initial direction (classic DVD angles)
-  const angles = [30, 45, 60, 120, 135, 150, 210, 225, 240, 300, 315, 330];
-  const angle = angles[Math.floor(Math.random() * angles.length)] * Math.PI / 180;
-
-  velocity.x = Math.cos(angle) * SPEED;
-  velocity.y = Math.sin(angle) * SPEED;
-
-  // Start in center
+  const angle = MathUtils.degToRad([30, 45, 60, 120, 135, 150, 210, 225, 240, 300, 315, 330][Math.floor(Math.random() * 12)]);
+  velocity.set(Math.cos(angle) * SPEED, Math.sin(angle) * SPEED);
+  position.set(0, 0);
+  previousX = previousY = 0;
   cardGroup.position.set(0, 0, 0);
-
-  animate();
+  resize();
 }
 
-/* ---------- 10. MAIN ANIMATION LOOP ---------- */
-function animate() {
-  requestAnimationFrame(animate);
-
-  // === MOVEMENT ===
-  cardGroup.position.x += velocity.x;
-  cardGroup.position.y += velocity.y;
-
-  // === CONTINUOUS CARD FLIPPING ===
-  if (!isFlipping) {
-    cardGroup.rotation.y += FLIP_SPEED * flipDirection;
-
-    // Randomly change flip direction
-    if (Math.random() < 0.01) {
-      flipDirection *= -1;
-    }
+/** Keep both animation loops and heat decay tied to visible elapsed time. */
+function animate(now) {
+  const interval = last ? now - last : 0;
+  last = now;
+  animation = requestAnimationFrame(animate);
+  const maxFPS = quality.frame(now, interval, work);
+  if (now - lastRender < 1000 / maxFPS - 1) return;
+  const start = performance.now();
+  const dt = lastRender ? Math.min((now - lastRender) / 1000, 0.05) : 0;
+  lastRender = now;
+  const reduce = reducedMotion.matches;
+  heat *= Math.exp(-0.277 * dt);
+  const slowAge = (now - cornerAt) / 1000;
+  const timeScale = reduce ? 0.28 : slowAge < 0.9 ? 0.12 : 1 - 0.88 * Math.exp(-2.5 * (slowAge - 0.9));
+  const target = SPEED * (1 + heat * 0.9);
+  velocity.setLength(MathUtils.lerp(velocity.length(), target, 1 - Math.exp(-1.6 * dt)));
+  const hit = bounce(position.x, position.y, velocity.x, velocity.y, boundX, boundY, dt * timeScale);
+  position.set(hit.x, hit.y);
+  velocity.set(hit.vx, hit.vy);
+  cardGroup.position.set(position.x * cssWorld, position.y * cssWorld, 0);
+  if (hit.hitX || hit.hitY) onBounce(now, hit);
+  if (!reduce) {
+    spinSpeed += (-60 * spin - 7 * spinSpeed) * dt;
+    spin += spinSpeed * dt;
+    squashSpeedX += (220 * (1 - squashX) - 14 * squashSpeedX) * dt;
+    squashSpeedY += (220 * (1 - squashY) - 14 * squashSpeedY) * dt;
+    squashX += squashSpeedX * dt;
+    squashY += squashSpeedY * dt;
+    cardGroup.rotation.y += 1.2 * dt * timeScale;
+    cardGroup.rotation.z = spin;
+    cardGroup.children.forEach(mesh => mesh.scale.set(squashX, squashY, 1));
+    updateParallax();
   }
-
-  // === BOUNDARY DETECTION ===
-  const halfWidth = window.innerWidth / 2;
-  const halfHeight = window.innerHeight / 2;
-  const cardHalfWidth = CARD_WIDTH / 2;
-  const cardHalfHeight = CARD_HEIGHT / 2;
-
-  let bounced = false;
-
-  // Left/Right boundaries
-  if (cardGroup.position.x <= -halfWidth + cardHalfWidth || 
-      cardGroup.position.x >= halfWidth - cardHalfWidth) {
-    velocity.x *= -BOUNCE_DAMPING;
-    cardGroup.position.x = Math.max(-halfWidth + cardHalfWidth, 
-                           Math.min(halfWidth - cardHalfWidth, cardGroup.position.x));
-    bounced = true;
-  }
-
-  // Top/Bottom boundaries
-  if (cardGroup.position.y <= -halfHeight + cardHalfHeight || 
-      cardGroup.position.y >= halfHeight - cardHalfHeight) {
-    velocity.y *= -BOUNCE_DAMPING;
-    cardGroup.position.y = Math.max(-halfHeight + cardHalfHeight, 
-                           Math.min(halfHeight - cardHalfHeight, cardGroup.position.y));
-    bounced = true;
-  }
-
-  // === BOUNCE EFFECTS ===
-  if (bounced) {
-    onBounce();
-  }
-
-  // === DYNAMIC LIGHTING ===
-  const time = Date.now() * 0.001;
-  directionalLight.position.x = Math.cos(time * 0.5) * 3;
-  directionalLight.position.y = Math.sin(time * 0.3) * 2;
-
-  // === PARALLAX CAMERA ===
-  updateParallax();
-
+  const upper = swatches.findIndex(stop => stop[0] > heat);
+  const a = swatches[upper < 1 ? swatches.length - 1 : upper - 1];
+  const b = swatches[upper < 1 ? swatches.length - 1 : upper];
+  const blend = a === b ? 0 : (heat - a[0]) / (b[0] - a[0]);
+  glow.setHSL(MathUtils.lerp(a[1], b[1], blend) / 360, MathUtils.lerp(a[2], b[2], blend) / 100, MathUtils.lerp(a[3], b[3], blend) / 100);
+  const [metalness, roughness] = materials[Math.floor(hits / 10) % materials.length];
+  edgeMaterial.metalness = metalness;
+  edgeMaterial.roughness = roughness;
+  edgeMaterial.color.copy(glow);
+  edgeMaterial.emissive.copy(glow).multiplyScalar(0.1 + heat * 0.5);
+  directionalLight.intensity = 1.2 + heat * 0.45;
+  bloomPass.strength = 0.25 + heat * 0.27;
   composer.render();
+  paintWake(dt, reduce);
+  work = performance.now() - start;
 }
 
-/* ---------- 11. BOUNCE HANDLER ---------- */
-function onBounce() {
-  console.log('💥 Bounce!');
+/** Keep the fading trail separate from the crisp 3D card and one-shot effects. */
+function paintWake(dt, reduce) {
+  if (!ink) return;
+  if (reduce || dt === 0) {
+    ink.clearRect(0, 0, trail.width, trail.height);
+  } else {
+    const fade = MathUtils.lerp(0.32, 0.07, Math.min(1, heat));
+    ink.globalCompositeOperation = 'destination-out';
+    ink.fillStyle = `rgba(0,0,0,${1 - (1 - fade) ** (dt * 60)})`;
+    ink.fillRect(0, 0, trail.width, trail.height);
 
-  // Color change
-  const newColor = colors[colorIndex % colors.length];
-  colorIndex++;
+    const x = trail.width / 2 + previousX * 0.5;
+    const y = trail.height / 2 - previousY * 0.5;
+    const radius = 14 + heat * 16;
+    const pigment = '#' + glow.getHexString();
+    const gradient = ink.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, pigment);
+    gradient.addColorStop(1, pigment + '00');
+    ink.globalCompositeOperation = 'source-over';
+    ink.globalAlpha = Math.min(0.3, 0.045 + heat * 0.12);
+    ink.fillStyle = gradient;
+    ink.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    ink.globalAlpha = 1;
+  }
+  previousX = position.x;
+  previousY = position.y;
+}
 
-  // Animate color change
-  gsap.to([frontMaterial.color, backMaterial.color], {
-    duration: 0.5,
-    r: ((newColor >> 16) & 255) / 255,
-    g: ((newColor >> 8) & 255) / 255,
-    b: (newColor & 255) / 255,
-    ease: "power2.out"
-  });
-
-  // Dramatic flip on bounce
-  isFlipping = true;
-  gsap.to(cardGroup.rotation, {
-    duration: 0.6,
-    y: cardGroup.rotation.y + Math.PI * (Math.random() > 0.5 ? 1 : -1),
-    ease: "back.out(1.7)",
-    onComplete: () => {
-      isFlipping = false;
-    }
-  });
-
-  // Spawn sparks
-  spawnSparks();
+/** Feed impacts into the tuned heat model, material cycle and optional audio. */
+function onBounce(now = performance.now(), hit = {}) {
+  const wall = hit.hitX || hit.hitY;
+  if (wall) {
+    combo = now - lastHit <= 1300 ? combo + 1 : 0;
+    lastHit = now;
+    hits++;
+    if (hit.corner) corners++;
+    try { localStorage.setItem('tfp-card-heat', JSON.stringify({ hits, corners })); } catch {}
+  }
+  heat = hit.corner ? 2 : Math.min(2, heat + (wall ? 0.16 * (1 + Math.min(combo, 8) * 0.18) : 0.12));
+  countLabel.textContent = 'Corners: ' + corners;
+  audio.trigger(combo, hit.corner);
+  if (reducedMotion.matches) return;
+  if (wall) {
+    squashX = hit.hitX ? 0.62 : 1.3;
+    squashY = hit.hitY ? 0.62 : 1.3;
+    spinSpeed += (Math.random() - 0.5) * (2 + heat * 3);
+  }
+  if (hit.corner) cornerAt = now;
+  if (wall && wake.children.length < 12) {
+    const mark = document.createElement('i');
+    mark.style.left = (innerWidth / 2 + position.x + (hit.hitX ? Math.sign(position.x) * (innerWidth / 2 - boundX) : 0)) + 'px';
+    mark.style.top = (innerHeight / 2 - position.y - (hit.hitY ? Math.sign(position.y) * (innerHeight / 2 - boundY) : 0)) + 'px';
+    mark.style.color = '#' + glow.getHexString();
+    if (hit.corner) mark.className = 'corner';
+    mark.addEventListener('animationend', () => mark.remove(), { once: true });
+    wake.append(mark);
+  }
+  spawnSparks(hit.corner ? 150 : SPARK_COUNT);
 }
 
 /* ---------- 12. SPARK EFFECTS ---------- */
-function spawnSparks() {
+function spawnSparks(count) {
   const positions = [];
 
-  for (let i = 0; i < SPARK_COUNT; i++) {
+  for (let i = 0; i < count; i++) {
     // Position sparks around card
     positions.push(
       cardGroup.position.x + (Math.random() - 0.5) * CARD_WIDTH,
@@ -338,9 +399,8 @@ if (window.DeviceOrientationEvent) {
         .then(response => {
           if (response === 'granted') {
             window.addEventListener('deviceorientation', handleOrientation);
-            console.log('📱 Gyroscope enabled');
           }
-        });
+        }).catch(() => {});
     }, { once: true });
   } else {
     window.addEventListener('deviceorientation', handleOrientation);
@@ -354,12 +414,45 @@ function updateParallax() {
 
 /* ---------- 14. INTERACTION CONTROLS ---------- */
 // Tap/click to trigger bounce effect
-document.addEventListener('click', () => {
+document.querySelector('#dvdCanvas').addEventListener('pointerdown', event => {
+  quality.interact();
+  const dx = position.x - (event.clientX - innerWidth / 2);
+  const dy = position.y - (innerHeight / 2 - event.clientY);
+  const distance = Math.hypot(dx, dy);
+  const onCard = Math.abs(dx) < innerWidth / 2 - boundX && Math.abs(dy) < innerHeight / 2 - boundY;
+  if (distance > 0 && !reducedMotion.matches) {
+    const impulse = onCard ? 260 : 380 / (1 + distance / 80);
+    velocity.x += dx / distance * impulse;
+    velocity.y += dy / distance * impulse;
+  }
+  if (onCard) heat = Math.min(2, heat + 0.18);
   onBounce();
+});
+const sound = document.querySelector('#card-sound');
+sound.addEventListener('click', async () => {
+  if (sound.getAttribute('aria-pressed') === 'true') {
+    await audio.stop();
+    sound.setAttribute('aria-pressed', 'false');
+    return;
+  }
+  try {
+    sound.setAttribute('aria-pressed', String(await audio.start()));
+  } catch {
+    sound.disabled = true;
+  }
+});
+const looks = ['Clean', 'CRT', 'Halftone'];
+let look = 0;
+document.querySelector('#card-look').addEventListener('click', event => {
+  look = (look + 1) % looks.length;
+  wake.dataset.look = looks[look].toLowerCase();
+  event.currentTarget.textContent = 'Look: ' + looks[look];
 });
 
 // Keyboard controls
 document.addEventListener('keydown', (e) => {
+  if (e.target.closest?.('button, a, input')) return;
+  quality.interact();
   switch (e.key) {
     case ' ': // Spacebar
       e.preventDefault();
@@ -384,22 +477,33 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-/* ---------- 15. RESPONSIVE HANDLING ---------- */
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  composer.setSize(window.innerWidth, window.innerHeight);
-  bloomPass.resolution.set(window.innerWidth, window.innerHeight);
+window.addEventListener('resize', resize);
+document.addEventListener('visibilitychange', () => {
+  cancelAnimationFrame(animation);
+  last = lastRender = 0;
+  quality.reset();
+  if (!document.hidden && !contextLost) animation = requestAnimationFrame(animate);
 });
-
-/* ---------- 16. START THE SHOW ---------- */
-// Wait a moment for textures to potentially load, then start
-setTimeout(init, 500);
-
-console.log('🎮 DVD Screensaver Controls:');
-console.log('  • Click/Tap: Trigger bounce effect');
-console.log('  • Spacebar: Trigger bounce effect');
-console.log('  • R: Reset position');
-console.log('  • Arrow keys: Change direction');
-console.log('  • Mouse/Touch: Parallax camera');
+renderer.domElement.addEventListener('webglcontextlost', () => {
+  contextLost = true;
+  cancelAnimationFrame(animation);
+  document.body.classList.add('fallback');
+  controls.hidden = true;
+});
+renderer.domElement.addEventListener('webglcontextrestored', () => {
+  contextLost = false;
+  document.body.classList.remove('fallback');
+  controls.hidden = false;
+  last = lastRender = 0;
+  if (!document.hidden) animation = requestAnimationFrame(animate);
+});
+if (new URLSearchParams(location.search).get('from') === 'space' && !reducedMotion.matches) {
+  const entry = document.createElement('i');
+  entry.className = 'space-entry';
+  entry.addEventListener('animationend', () => entry.remove(), { once: true });
+  wake.append(entry);
+}
+init();
+countLabel.textContent = 'Corners: ' + corners;
+controls.hidden = false;
+if (!document.hidden) animation = requestAnimationFrame(animate);
