@@ -13,7 +13,6 @@ import {
   TextureLoader,
   SRGBColorSpace,
   MeshStandardMaterial,
-  PlaneGeometry,
   Mesh,
   DirectionalLight,
   AmbientLight,
@@ -24,7 +23,6 @@ import {
   Points,
   Float32BufferAttribute,
   AdditiveBlending,
-  DoubleSide,
   Group,
   BoxGeometry,
   Color
@@ -37,6 +35,8 @@ import { createQuality, reducedMotion } from './quality.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 
 /* ---------- 1. CONFIGURATION ---------- */
 const CARD_WIDTH = 400;      // Card width in pixels
@@ -48,7 +48,7 @@ const SPARK_LIFE = 800;      // Spark lifetime in ms
 
 /* ---------- 2. SCENE SETUP ---------- */
 const scene = new Scene();
-const camera = new PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+const camera = new PerspectiveCamera(75, window.innerWidth / window.innerHeight, 5, 2000);
 const renderer = new WebGLRenderer({
   canvas: document.getElementById('dvdCanvas'),
   antialias: true,
@@ -64,14 +64,12 @@ const textureLoader = new TextureLoader();
 // Create fallback materials first
 const frontMaterial = new MeshStandardMaterial({
   color: 0x71ae4f,
-  side: DoubleSide,
   metalness: 0.1,
   roughness: 0.3
 });
 
 const backMaterial = new MeshStandardMaterial({
   color: 0x2d5a2d,
-  side: DoubleSide,
   metalness: 0.1,
   roughness: 0.3
 });
@@ -81,6 +79,7 @@ textureLoader.load(
   'bizCardFront.png',
   (texture) => {
     texture.colorSpace = SRGBColorSpace;
+    texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     frontMaterial.map = texture;
     frontMaterial.color.setHex(0xffffff); // Reset to white for texture
     frontMaterial.needsUpdate = true;
@@ -96,6 +95,7 @@ textureLoader.load(
   'bizcardgreenback.png',
   (texture) => {
     texture.colorSpace = SRGBColorSpace;
+    texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     backMaterial.map = texture;
     backMaterial.color.setHex(0xffffff); // Reset to white for texture
     backMaterial.needsUpdate = true;
@@ -106,25 +106,14 @@ textureLoader.load(
   }
 );
 
-/* ---------- 4. CARD CREATION (Two-sided plane) ---------- */
-const cardGeometry = new PlaneGeometry(CARD_WIDTH, CARD_HEIGHT);
-
-// Create two meshes for front and back
-const frontCard = new Mesh(cardGeometry, frontMaterial);
-const backCard = new Mesh(cardGeometry, backMaterial);
-
-// Position back card slightly behind front card
+/* ---------- 4. CARD CREATION ---------- */
+// Assign each texture to the solid's own face so no layers compete for depth.
 const edgeMaterial = new MeshStandardMaterial({ color: 0x71ae4f, metalness: 0.7, roughness: 0.28 });
-const cardEdge = new Mesh(new BoxGeometry(CARD_WIDTH, CARD_HEIGHT, 5), edgeMaterial);
-frontCard.position.z = 3;
-backCard.position.z = -3;
-backCard.rotation.y = Math.PI; // Flip back card 180°
-
-// Group both cards together
+const card = new Mesh(new BoxGeometry(CARD_WIDTH, CARD_HEIGHT, 5), [
+  edgeMaterial, edgeMaterial, edgeMaterial, edgeMaterial, frontMaterial, backMaterial,
+]);
 const cardGroup = new Group();
-cardGroup.add(cardEdge);
-cardGroup.add(frontCard);
-cardGroup.add(backCard);
+cardGroup.add(card);
 scene.add(cardGroup);
 
 /* ---------- 5. LIGHTING ---------- */
@@ -146,6 +135,10 @@ const bloomPass = new UnrealBloomPass(
   0.85
 );
 composer.addPass(bloomPass);
+// Composer renders into its own buffer, so the canvas antialias setting is insufficient.
+const antialias = new ShaderPass(FXAAShader);
+const drawingBuffer = new Vector2();
+composer.addPass(antialias);
 
 /* ---------- 7. PARTICLE SYSTEM ---------- */
 const sparksGeometry = new BufferGeometry();
@@ -213,6 +206,8 @@ function resize() {
   renderer.setSize(innerWidth, innerHeight);
   composer.setPixelRatio(Math.min(devicePixelRatio, 2) * qualityScale);
   composer.setSize(innerWidth, innerHeight);
+  renderer.getDrawingBufferSize(drawingBuffer);
+  antialias.material.uniforms.resolution.value.set(1 / drawingBuffer.x, 1 / drawingBuffer.y);
   cssWorld = 2 * camera.position.z * Math.tan(MathUtils.degToRad(camera.fov / 2)) / innerHeight;
   const fit = Math.min(1, innerWidth * 0.58 * cssWorld / CARD_WIDTH, innerHeight * 0.5 * cssWorld / CARD_HEIGHT);
   cardGroup.scale.setScalar(fit);
@@ -279,6 +274,7 @@ function animate(now) {
   directionalLight.intensity = 1.2 + heat * 0.45;
   bloomPass.strength = 0.25 + heat * 0.27;
   composer.render();
+  document.body.classList.add('card-rendering');
   paintWake(dt, reduce);
   work = performance.now() - start;
 }
@@ -294,8 +290,15 @@ function paintWake(dt, reduce) {
     ink.fillStyle = `rgba(0,0,0,${1 - (1 - fade) ** (dt * 60)})`;
     ink.fillRect(0, 0, trail.width, trail.height);
 
-    const x = trail.width / 2 + previousX * 0.5;
-    const y = trail.height / 2 - previousY * 0.5;
+    const speed = Math.max(1, velocity.length());
+    const trailingX = velocity.x / speed;
+    const trailingY = velocity.y / speed;
+    const behind = Math.hypot(
+      (innerWidth / 2 - boundX) * trailingX * Math.abs(Math.cos(cardGroup.rotation.y)),
+      (innerHeight / 2 - boundY) * trailingY,
+    ) + 12;
+    const x = trail.width / 2 + (previousX - trailingX * behind) * 0.5;
+    const y = trail.height / 2 - (previousY - trailingY * behind) * 0.5;
     const radius = 14 + heat * 16;
     const pigment = '#' + glow.getHexString();
     const gradient = ink.createRadialGradient(x, y, 0, x, y, radius);
