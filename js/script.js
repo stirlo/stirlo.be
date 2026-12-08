@@ -233,6 +233,10 @@ function animate(now) {
   const interval = last ? now - last : 0;
   last = now;
   animation = requestAnimationFrame(animate);
+  if (document.documentElement.classList.contains('play-active')) {
+    lastRender = 0;
+    return;
+  }
   const maxFPS = quality.frame(now, interval, work);
   if (now - lastRender < 1000 / maxFPS - 1) return;
   const start = performance.now();

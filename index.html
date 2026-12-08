@@ -19,7 +19,8 @@
   <meta property="og:image" content="https://stirlo.be/android-chrome-512x512.png"/>
   <meta property="og:image:width" content="512"/>
   <meta property="og:image:height" content="512"/>
-  <link rel="stylesheet" href="style.css?v=clean-card-2"/>
+  <link rel="stylesheet" href="style.css?v=play-card-1"/>
+<link rel="stylesheet" href="/assets/play-mode/play.css">
 </head>
 <body>
   <div id="container">
@@ -54,7 +55,7 @@
   <script async src="./js/es-module-shims.min.js"></script>
 
   <script type="module">
-    import('./js/script.js?v=clean-card-2').catch(err => {
+    import('./js/script.js?v=play-card-1').catch(err => {
       // Fallback: show static card if WebGL fails
       console.warn('3D load failed, showing fallback', err);
       document.body.classList.add('fallback');
@@ -66,5 +67,6 @@
   <script>
     document.getElementById('currentYear').textContent = new Date().getFullYear();
   </script>
+<script data-cfasync="false" type="module" data-play-mode="card" src="/assets/play-mode/play.js"></script>
 </body>
 </html>
